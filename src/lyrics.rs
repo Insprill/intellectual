@@ -1,16 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use actix_web::{HttpRequest, Responder, Result, get, web};
 use askama::Template;
-use futures::{StreamExt, future};
-
-use futures::stream::FuturesUnordered;
+use futures::future;
+use log::warn;
 use scraper::node::Element;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::Deserialize;
 
-use crate::genius::{self, GeniusReferentResponse, GeniusSong};
+use crate::genius::{self, GeniusReferent, GeniusSong};
 use crate::settings::{Settings, settings_from_req};
 use crate::templates::template;
 use crate::utils;
@@ -37,26 +36,45 @@ struct TextLyric {
 
 struct LyricPart {
     text: String,
-    /// The ID of the Genius referent (annotation) this part of the line is linked to.
-    annotation_id: Option<i32>,
+    referent: Option<Referent>,
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone, Copy)]
+struct Referent {
+    id: u32,
+    // Repeated sections share a referent, so the id alone can't anchor the clicked line.
+    occurrence: usize,
+    // Only the first part of each occurrence carries the anchor.
+    anchor: bool,
+}
+
+impl Referent {
+    // The first occurrence keeps Genius's own `note-{id}`, so their links open it.
+    fn note_id(&self) -> String {
+        match self.occurrence {
+            1 => format!("note-{}", self.id),
+            n => format!("note-{}-{n}", self.id),
+        }
+    }
+}
+
 struct Annotation {
-    pub id: i32,
     pub quote: String,
     pub body: String,
     pub votes: i32,
 }
 
-impl From<&GeniusReferentResponse> for Annotation {
-    fn from(value: &GeniusReferentResponse) -> Self {
-        Annotation {
-            id: value.referent.id,
-            quote: value.referent.fragment.clone(),
-            body: value.referent.annotations[0].body.html.clone(),
-            votes: value.referent.annotations[0].votes_total,
-        }
+impl Annotation {
+    fn from_referent(referent: GeniusReferent) -> Option<(u32, Self)> {
+        let annotation = referent.annotations.into_iter().next()?;
+        Some((
+            referent.id,
+            Annotation {
+                quote: referent.fragment,
+                body: annotation.body.html,
+                votes: annotation.votes_total,
+            },
+        ))
     }
 }
 
@@ -65,7 +83,8 @@ impl From<&GeniusReferentResponse> for Annotation {
 struct LyricsTemplate<'a> {
     settings: Settings,
     verses: Vec<Verse>,
-    annotations: Vec<Annotation>,
+    // Keyed by referent id. Empty unless the page was opened through an annotation link.
+    annotations: HashMap<u32, Annotation>,
     path: &'a str,
     song: GeniusSong,
 }
@@ -73,6 +92,9 @@ struct LyricsTemplate<'a> {
 #[derive(Debug, Deserialize)]
 pub struct LyricsQuery {
     id: Option<u32>,
+    // Same format Genius redirects annotation links to (`?referent_id={id}#note-{id}`).
+    // Its presence is what loads annotations; the fragment picks the one to show.
+    referent_id: Option<u32>,
 }
 
 // Non-song texts (speeches, poems, etc.) end in '-annotated' instead of '-lyrics'.
@@ -80,25 +102,31 @@ pub struct LyricsQuery {
 pub async fn lyrics(req: HttpRequest, info: web::Query<LyricsQuery>) -> Result<impl Responder> {
     let document: Html;
     let song: GeniusSong;
+    let annotations: HashMap<u32, Annotation>;
 
     let path = req.match_info().query("path").trim_end_matches('?');
 
     if let Some(id) = info.id {
-        let responses = future::join(
+        let responses = future::join3(
             genius::get_text(genius::SubDomain::Root, path, None),
             genius::get_song(id),
+            get_annotations(id, info.referent_id),
         )
         .await;
         document = Html::parse_document(&responses.0?);
         song = responses.1?;
+        annotations = responses.2;
     } else {
         let lyric_page = genius::get_text(genius::SubDomain::Root, path, None).await?;
         document = Html::parse_document(&lyric_page);
         let id = get_song_id(&document)?;
-        song = genius::get_song(id).await?;
+        let responses =
+            future::join(genius::get_song(id), get_annotations(id, info.referent_id)).await;
+        song = responses.0?;
+        annotations = responses.1;
     }
 
-    let (verses, annotations) = scrape_lyrics(&document).await;
+    let verses = parse_lyrics(&document);
 
     Ok(template(LyricsTemplate {
         settings: settings_from_req(&req),
@@ -121,33 +149,42 @@ fn get_song_id(document: &Html) -> crate::Result<u32> {
         .parse::<u32>()?)
 }
 
-async fn scrape_lyrics(document: &Html) -> (Vec<Verse>, Vec<Annotation>) {
-    let verses = parse_lyrics(document);
+// Genius caps referent pages at 50.
+const REFERENTS_PER_PAGE: u8 = 50;
+const MAX_REFERENT_PAGES: u8 = 5;
 
-    let annotation_ids: HashSet<i32> = verses
-        .iter()
-        .flat_map(|verse| &verse.lyrics)
-        .filter_map(|lyric| match lyric {
-            Lyric::Text(text) => Some(&text.parts),
-            Lyric::Blank => None,
-        })
-        .flatten()
-        .filter_map(|part| part.annotation_id)
-        .collect();
+// Failed annotations shouldn't take the lyrics down with them.
+async fn get_annotations(song_id: u32, referent_id: Option<u32>) -> HashMap<u32, Annotation> {
+    let mut annotations = HashMap::new();
+    let Some(referent_id) = referent_id else {
+        return annotations;
+    };
 
-    let annotations = annotation_ids
-        .into_iter()
-        .map(genius::get_annotation)
-        .collect::<FuturesUnordered<_>>()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .filter_map(|res| res.ok())
-        .filter(|res| !res.referent.annotations.is_empty())
-        .map(|res| Annotation::from(&res))
-        .collect();
+    for page in 1..=MAX_REFERENT_PAGES {
+        let referents = match genius::get_song_referents(song_id, page, REFERENTS_PER_PAGE).await {
+            Ok(referents) => referents,
+            Err(err) => {
+                warn!("Failed to fetch annotations for song {song_id} (page {page}): {err}");
+                break;
+            }
+        };
+        let count = referents.len();
+        annotations.extend(referents.into_iter().filter_map(Annotation::from_referent));
+        // The response's `next_page` is always null, so a short page is the only end marker.
+        if count < REFERENTS_PER_PAGE as usize {
+            break;
+        }
+    }
 
-    (verses, annotations)
+    // The list omits verified annotations, so the clicked one may still be missing.
+    if !annotations.contains_key(&referent_id) {
+        match genius::get_referent(referent_id).await {
+            Ok(referent) => annotations.extend(Annotation::from_referent(referent)),
+            Err(err) => warn!("Failed to fetch annotation for referent {referent_id}: {err}"),
+        }
+    }
+
+    annotations
 }
 
 /// Turns the lyrics containers of a Genius song page into verses.
@@ -170,7 +207,7 @@ fn parse_lyrics(document: &Html) -> Vec<Verse> {
             lyrics: vec![Lyric::Text(TextLyric {
                 parts: vec![LyricPart {
                     text: "This song has no lyrics.".to_owned(),
-                    annotation_id: None,
+                    referent: None,
                 }],
             })],
         });
@@ -178,19 +215,19 @@ fn parse_lyrics(document: &Html) -> Vec<Verse> {
     verses
 }
 
-fn collect_lyrics(element: ElementRef, annotation_id: Option<i32>, builder: &mut LyricsBuilder) {
+fn collect_lyrics(element: ElementRef, referent: Option<Referent>, builder: &mut LyricsBuilder) {
     for child in element.children() {
         match child.value() {
-            Node::Text(text) => builder.text(text, annotation_id),
+            Node::Text(text) => builder.text(text, referent),
             Node::Element(e) if e.name() == "br" => builder.line_break(),
             // The song summary and contributor information sit inside the first container in this div.
             Node::Element(e) if e.attr("data-exclude-from-selection").is_some() => {
                 builder.block_break();
             }
             Node::Element(e) => {
-                let annotation_id = annotation_id.or_else(|| get_annotation_id(e));
+                let child_referent = get_referent(e, builder).or(referent);
                 if let Some(child) = ElementRef::wrap(child) {
-                    collect_lyrics(child, annotation_id, builder);
+                    collect_lyrics(child, child_referent, builder);
                 }
             }
             _ => {}
@@ -199,12 +236,13 @@ fn collect_lyrics(element: ElementRef, annotation_id: Option<i32>, builder: &mut
 }
 
 /// Annotated lyrics are wrapped in a link to the referent, e.g. `/12345/Artist-song/Fragment`.
-fn get_annotation_id(element: &Element) -> Option<i32> {
+fn get_referent(element: &Element, builder: &mut LyricsBuilder) -> Option<Referent> {
     if element.name() != "a" {
         return None;
     }
     let path = element.attr("href")?.trim_start_matches('/');
-    path.split_once('/')?.0.parse().ok()
+    let id = path.split_once('/')?.0.parse::<u32>().ok()?;
+    Some(builder.next_referent(id))
 }
 
 #[derive(Default)]
@@ -213,20 +251,40 @@ struct LyricsBuilder {
     verse: Verse,
     /// The parts of the line currently being read.
     line: Vec<LyricPart>,
+    occurrences: HashMap<u32, usize>,
+    anchored: HashSet<(u32, usize)>,
 }
 
 impl LyricsBuilder {
-    fn text(&mut self, text: &str, annotation_id: Option<i32>) {
+    fn next_referent(&mut self, id: u32) -> Referent {
+        let occurrence = self.occurrences.entry(id).or_default();
+        *occurrence += 1;
+        Referent {
+            id,
+            occurrence: *occurrence,
+            anchor: true,
+        }
+    }
+
+    fn text(&mut self, text: &str, mut referent: Option<Referent>) {
         if text.is_empty() {
             return;
+        }
+        if let Some(current) = referent.as_mut() {
+            current.anchor = self.anchored.insert((current.id, current.occurrence));
         }
         // Text split over inline elements, like `<i>M</i><i>ike</i>`, belongs to the same part so
         // the template won't put whitespace between the pieces.
         match self.line.last_mut() {
-            Some(last) if last.annotation_id == annotation_id => last.text.push_str(text),
+            Some(last)
+                if last.referent.map(|r| (r.id, r.occurrence))
+                    == referent.map(|r| (r.id, r.occurrence)) =>
+            {
+                last.text.push_str(text);
+            }
             _ => self.line.push(LyricPart {
                 text: text.to_owned(),
-                annotation_id,
+                referent,
             }),
         }
     }
@@ -319,6 +377,19 @@ mod tests {
         "</body></html>",
     );
 
+    // Genius serves the lyrics container minified, without whitespace between elements.
+    const LYRICS: &str = concat!(
+        r#"<div data-lyrics-container="true">"#,
+        r#"<div data-exclude-from-selection="true"><a href="/artists/Some-artist">Artist</a> summary</div>"#,
+        "[Intro]<br>",
+        r#"<a href="/101/Some-song/First-line"><span>First line<br>of the referent</span></a><span tabindex="0"></span><br>"#,
+        "Plain line<br><br>",
+        "[Chorus]<br>",
+        r#"Plain start, <a href="/202/Some-song/Annotated-end">annotated end</a><span tabindex="0"></span><br>"#,
+        r#"<a href="/202/Some-song/Annotated-end">Repeated</a><span tabindex="0"></span>"#,
+        "</div>"
+    );
+
     fn parse(html: &str) -> Vec<Verse> {
         parse_lyrics(&Html::parse_document(html))
     }
@@ -339,8 +410,8 @@ mod tests {
                     for part in &text.parts {
                         out.push('|');
                         out.push_str(&part.text);
-                        if let Some(id) = part.annotation_id {
-                            out.push_str(&format!("@{id}"));
+                        if let Some(referent) = part.referent {
+                            out.push_str(&format!("@{}", referent.id));
                         }
                         out.push('|');
                     }
@@ -349,6 +420,18 @@ mod tests {
             }
         }
         out
+    }
+
+    fn parts(verse: &Verse, line: usize) -> &[LyricPart] {
+        match &verse.lyrics[line] {
+            Lyric::Text(text) => &text.parts,
+            Lyric::Blank => panic!("line {line} is blank"),
+        }
+    }
+
+    fn referent(part: &LyricPart) -> Option<(u32, usize, bool)> {
+        part.referent
+            .map(|referent| (referent.id, referent.occurrence, referent.anchor))
     }
 
     #[test]
@@ -379,6 +462,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_lyrics_keeps_referent_ids_without_fetching() {
+        let document = Html::parse_document(LYRICS);
+        let verses = parse_lyrics(&document);
+        let verse = |title| verses.iter().find(|v| v.title == title).unwrap();
+
+        let intro = verse("[Intro]");
+        assert_eq!(intro.lyrics.len(), 3);
+        assert_eq!(parts(intro, 0)[0].text, "First line");
+        assert_eq!(referent(&parts(intro, 0)[0]), Some((101, 1, true)));
+        assert_eq!(parts(intro, 1)[0].text, "of the referent");
+        assert_eq!(referent(&parts(intro, 1)[0]), Some((101, 1, false)));
+        assert_eq!(referent(&parts(intro, 2)[0]), None);
+
+        let line = parts(verse("[Chorus]"), 0);
+        assert_eq!(referent(&line[0]), None);
+        assert_eq!(line[1].text, "annotated end");
+        assert_eq!(referent(&line[1]), Some((202, 1, true)));
+
+        // A repeated section links to the same referent again; it needs its own anchor.
+        let repeated = &parts(verse("[Chorus]"), 1)[0];
+        assert_eq!(referent(repeated), Some((202, 2, true)));
+        assert_eq!(line[1].referent.unwrap().note_id(), "note-202");
+        assert_eq!(repeated.referent.unwrap().note_id(), "note-202-2");
+    }
+
+    #[test]
     fn template_puts_no_whitespace_between_parts() {
         let song: GeniusSong = serde_json::from_str(
             r#"{
@@ -402,7 +511,7 @@ mod tests {
         let page = LyricsTemplate {
             settings: Settings::default(),
             verses,
-            annotations: Vec::new(),
+            annotations: HashMap::new(),
             path: "Artist-song-lyrics",
             song,
         }
@@ -414,8 +523,8 @@ mod tests {
         );
         assert!(
             page.contains(concat!(
-                "<p class=\"song-lyric\">First ",
-                "<span><a class=\"annotation-link\" href=\"#annotation-123\">li</a></span>ne</p>"
+                "<div class=\"song-lyric\">First ",
+                "<a class=\"annotation-link\" id=\"ref-123-1\" href=\"/Artist-song-lyrics?id=1&amp;referent_id=123#ref-123-1\">li</a>ne</div>"
             )),
             "{page}"
         );

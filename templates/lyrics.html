@@ -11,7 +11,7 @@
         <div class="header-details">
             <div class="song-info">
                 <p class="title">{{ song.title|e }}</p>
-                <p class="artist-name">By 
+                <p class="artist-name">By
                     <a href="/{{ utils::path_from_url(song.primary_artist.url)|urlencode }}">
                         <cite>{{ song.primary_artist.name|e }}</cite>
                     </a>
@@ -46,40 +46,23 @@
                         <br/>
                     {% when Lyric::Text(text_lyric) %}
                         {# No whitespace between the parts, as it would show up as a space in the middle of a word. #}
-                        <p class="song-lyric">
+                        <div class="song-lyric">
                             {%- for part in text_lyric.parts -%}
-                                {%- if let Some(id) = part.annotation_id -%}
-                                    <span><a class="annotation-link" href="#annotation-{{ id }}">{{ part.text|e }}</a></span>
+                                {%- if let Some(referent) = part.referent -%}
+                                    <a class="annotation-link"{% if referent.anchor %} id="ref-{{ referent.id }}-{{ referent.occurrence }}"{% endif %} href="{% if annotations.contains_key(referent.id) %}#{{ referent.note_id() }}{% else %}/{{ path|urlencode }}?id={{ song.id }}&amp;referent_id={{ referent.id }}#ref-{{ referent.id }}-{{ referent.occurrence }}{% endif %}">{{ part.text|e }}</a>
+                                    {%- if referent.anchor -%}
+                                        {%- if let Some(annotation) = annotations.get(referent.id) -%}
+                                            {%- include "annotation.html" -%}
+                                        {%- endif -%}
+                                    {%- endif -%}
                                 {%- else -%}
                                     {{ part.text|e }}
                                 {%- endif -%}
                             {%- endfor -%}
-                        </p>
+                        </div>
                 {% endmatch %}
             {% endfor %}
         </div>
     {% endfor %}
 </div>
-{% for annotation in annotations %}
-  <div id="annotation-{{ annotation.id }}" class="annotation">
-    <a href="#!" class="annotation__backdrop" aria-label="Close Annotation"></a>
-    <div class="annotation__inner">
-        <div class="annotation__header">
-          <div class="annotation__quote">
-            “{{ annotation.quote }}”
-          </div>
-          <div class="annotation__actions">
-            <div class="annotation__votes">
-              👍 {{ annotation.votes }}
-            </div>
-            <a href="#!" class="annotation__close" aria-label="Close">&times;</a>
-          </div>
-        </div>
-
-        <div class="annotation__content">
-            {{ annotation.body|safe }}
-        </div>
-    </div>
-  </div>
-{% endfor %}
 {% endblock %}
