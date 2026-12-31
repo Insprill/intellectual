@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.9.0] - 2026-12-31
+
+### Added
+- Annotation support with inline lyric markup, annotation modals, GIFs, YouTube embeds, and verified annotations.
+- Search from the navigation bar.
+- Added handling for Genius rate limits.
+
+### Changed
+- Aligned page layouts with the navigation bar and improved image resizing and aspect-ratio handling.
+- Increased Genius request timeouts to 30 seconds.
+
+### Fixed
+- Fixed lyrics parsing for inline markup, line breaks, and trailing blank lines.
+- Fixed 404s when opening non-song Genius pages, such as speeches and poems.
+- Fixed artist pages without embedded JSON returning 500 errors.
+- Fixed artist and album links in descriptions not being rewritten correctly.
+- Fixed theme settings not persisting in Chromium-based browsers.
+- Fixed Genius error responses being parsed as page data instead of showing an internal error page.
+- Fixed broken song thumbnails when cover art is missing.
+- Fixed the Inter font not being applied.
+
 ## [0.8.2] - 2025-05-23
 
 ### Fixed
@@ -165,7 +186,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [#6]: https://github.com/Insprill/intellectual/pull/6
 
 <!-- Diffs -->
-[Unreleased]: https://github.com/Insprill/intellectual/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/Insprill/intellectual/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Insprill/intellectual/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/Insprill/intellectual/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/Insprill/intellectual/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Insprill/intellectual/compare/v0.7.0...v0.8.0
