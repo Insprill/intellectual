@@ -21,7 +21,7 @@ static LYRIC_SELECTOR: LazyLock<Selector> =
 
 #[derive(Default)]
 struct Verse {
-    title: String,
+    title: Option<TextLyric>,
     lyrics: Vec<Lyric>,
 }
 
@@ -203,7 +203,7 @@ fn parse_lyrics(document: &Html) -> Vec<Verse> {
     let mut verses = builder.finish();
     if verses.is_empty() {
         verses.push(Verse {
-            title: String::new(),
+            title: None,
             lyrics: vec![Lyric::Text(TextLyric {
                 parts: vec![LyricPart {
                     text: "This song has no lyrics.".to_owned(),
@@ -300,7 +300,7 @@ impl LyricsBuilder {
             self.paragraph_break();
         } else if text.starts_with('[') && text.ends_with(']') {
             self.finish_verse();
-            self.verse.title = text.to_owned();
+            self.verse.title = Some(TextLyric { parts });
         } else {
             self.verse.lyrics.push(Lyric::Text(TextLyric { parts }));
         }
@@ -324,7 +324,7 @@ impl LyricsBuilder {
         while matches!(verse.lyrics.last(), Some(Lyric::Blank)) {
             verse.lyrics.pop();
         }
-        if !verse.title.is_empty() || !verse.lyrics.is_empty() {
+        if verse.title.is_some() || !verse.lyrics.is_empty() {
             self.verses.push(verse);
         }
     }
@@ -403,7 +403,18 @@ mod tests {
     fn render(verses: &[Verse]) -> String {
         let mut out = String::new();
         for verse in verses {
-            out.push_str(&verse.title);
+            if let Some(title) = &verse.title {
+                for part in &title.parts {
+                    if let Some(referent) = part.referent {
+                        out.push('|');
+                        out.push_str(&part.text);
+                        out.push_str(&format!("@{}", referent.id));
+                        out.push('|');
+                    } else {
+                        out.push_str(&part.text);
+                    }
+                }
+            }
             out.push('\n');
             for lyric in &verse.lyrics {
                 if let Lyric::Text(text) = lyric {
@@ -462,10 +473,36 @@ mod tests {
     }
 
     #[test]
+    fn annotated_header() {
+        let verses = parse(&container(concat!(
+            "<a href=\"/123/Artist-song/Bridge\"><span>[Bridge: Artist]</span></a><br>",
+            "Line",
+        )));
+        let title = verses[0].title.as_ref().unwrap();
+        assert_eq!(title.parts.len(), 1);
+        assert_eq!(title.parts[0].text, "[Bridge: Artist]");
+        assert_eq!(referent(&title.parts[0]), Some((123, 1, true)));
+    }
+
+    #[test]
     fn parse_lyrics_keeps_referent_ids_without_fetching() {
         let document = Html::parse_document(LYRICS);
         let verses = parse_lyrics(&document);
-        let verse = |title| verses.iter().find(|v| v.title == title).unwrap();
+        let verse = |expected| {
+            verses
+                .iter()
+                .find(|v| {
+                    v.title.as_ref().is_some_and(|title| {
+                        title
+                            .parts
+                            .iter()
+                            .map(|part| part.text.as_str())
+                            .collect::<String>()
+                            == expected
+                    })
+                })
+                .unwrap()
+        };
 
         let intro = verse("[Intro]");
         assert_eq!(intro.lyrics.len(), 3);
@@ -487,9 +524,8 @@ mod tests {
         assert_eq!(repeated.referent.unwrap().note_id(), "note-202-2");
     }
 
-    #[test]
-    fn template_puts_no_whitespace_between_parts() {
-        let song: GeniusSong = serde_json::from_str(
+    fn test_song() -> GeniusSong {
+        serde_json::from_str(
             r#"{
                 "id": 1, "title": "Song", "path": "/Artist-song-lyrics",
                 "header_image_url": "https://example.com/header.png",
@@ -504,10 +540,16 @@ mod tests {
                 }
             }"#,
         )
-        .unwrap();
-        let verses = parse(&container(
+        .unwrap()
+    }
+
+    #[test]
+    fn template_puts_no_whitespace_between_parts() {
+        let song = test_song();
+        let verses = parse(&container(concat!(
+            "<a href=\"/456/Artist-song/Bridge\"><span>[Bridge]</span></a><br>",
             "[Verse 1]<br><i>F</i><i>irst</i> <a href=\"/123/Artist-song/Li\"><span>li</span></a>ne",
-        ));
+        )));
         let page = LyricsTemplate {
             settings: Settings::default(),
             verses,
@@ -528,6 +570,44 @@ mod tests {
             )),
             "{page}"
         );
+        assert!(
+            page.contains(concat!(
+                "<h2 class=\"song-lyric\"><a class=\"annotation-link\" ",
+                "href=\"/Artist-song-lyrics?id=1&amp;referent_id=456#ref-456-1\">[Bridge]</a></h2>"
+            )),
+            "{page}"
+        );
+    }
+
+    #[test]
+    fn annotated_header_template() {
+        let html =
+            container("<a href=\"/456/Artist-song/Bridge\"><span>[Bridge]</span></a><br>Line");
+        let mut annotations = HashMap::new();
+        annotations.insert(
+            456,
+            Annotation {
+                quote: "[Bridge]".to_owned(),
+                body: "Bridge annotation".to_owned(),
+                votes: 1,
+            },
+        );
+        let page = LyricsTemplate {
+            settings: Settings::default(),
+            verses: parse(&html),
+            annotations,
+            path: "Artist-song-lyrics",
+            song: test_song(),
+        }
+        .render()
+        .unwrap();
+
+        assert!(page.contains("<a class=\"annotation-link\" href=\"#note-456\">[Bridge]</a>"));
+        assert!(page.contains("class=\"annotation-anchor\" id=\"ref-456-1\""));
+        let header_end = page.find("</h2>").unwrap();
+        let anchor = page.find("class=\"annotation-anchor\"").unwrap();
+        let annotation = page.find("id=\"note-456\"").unwrap();
+        assert!(header_end < anchor && anchor < annotation, "{page}");
     }
 
     #[test]
@@ -549,7 +629,7 @@ mod tests {
                 "\n",
                 "|Exercitation ullamco|\n",
                 "|Laboris nisi ut|\n",
-                "[Chorus: Lorem]\n",
+                "|[Chorus: Lorem]@444|\n",
                 "|Duis aute irure|\n",
                 "|Dolor in reprehenderit|\n",
             )

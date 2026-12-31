@@ -140,7 +140,7 @@ html {
 /* Prevent scrolling the main page while an annotation is open.
    Same condition as the display rule below, or a targeted lyric without
    a loaded annotation would leave the page stuck. */
-html:has(.annotation:target, .annotation-link:target + .annotation) {
+html:has(.annotation:target, .annotation-link:target + .annotation, .annotation-anchor:target + .annotation) {
     overflow: hidden;
 }
 
@@ -155,7 +155,8 @@ html:has(.annotation:target, .annotation-link:target + .annotation) {
 /* Opened in place by its own id, or by the lyric link's id right before it
    when the page was just reloaded to land on that line. */
 .annotation:target,
-.annotation-link:target + .annotation {
+.annotation-link:target + .annotation,
+.annotation-anchor:target + .annotation {
     display: flex;
     align-items: center;
     justify-content: center;

@@ -37,8 +37,21 @@
     </div>
     {% for verse in verses %}
         <div class="verse">
-            {% if !verse.title.is_empty() %}
-                <h2 class="song-lyric">{{ verse.title|e }}</h2>
+            {% if let Some(text_lyric) = verse.title.as_ref() %}
+                {% let is_header = true %}
+                <h2 class="song-lyric">
+                    {%- include "lyric_parts.html" -%}
+                </h2>
+                {% for part in text_lyric.parts %}
+                    {% if let Some(referent) = part.referent %}
+                        {% if referent.anchor %}
+                            <span class="annotation-anchor" id="ref-{{ referent.id }}-{{ referent.occurrence }}"></span>
+                            {% if let Some(annotation) = annotations.get(referent.id) %}
+                                {% include "annotation.html" %}
+                            {% endif %}
+                        {% endif %}
+                    {% endif %}
+                {% endfor %}
             {% endif %}
             {% for lyric in verse.lyrics %}
                 {% match lyric %}
@@ -46,19 +59,9 @@
                         <br/>
                     {% when Lyric::Text(text_lyric) %}
                         {# No whitespace between the parts, as it would show up as a space in the middle of a word. #}
+                        {% let is_header = false %}
                         <div class="song-lyric">
-                            {%- for part in text_lyric.parts -%}
-                                {%- if let Some(referent) = part.referent -%}
-                                    <a class="annotation-link"{% if referent.anchor %} id="ref-{{ referent.id }}-{{ referent.occurrence }}"{% endif %} href="{% if annotations.contains_key(referent.id) %}#{{ referent.note_id() }}{% else %}/{{ path|urlencode }}?id={{ song.id }}&amp;referent_id={{ referent.id }}#ref-{{ referent.id }}-{{ referent.occurrence }}{% endif %}">{{ part.text|e }}</a>
-                                    {%- if referent.anchor -%}
-                                        {%- if let Some(annotation) = annotations.get(referent.id) -%}
-                                            {%- include "annotation.html" -%}
-                                        {%- endif -%}
-                                    {%- endif -%}
-                                {%- else -%}
-                                    {{ part.text|e }}
-                                {%- endif -%}
-                            {%- endfor -%}
+                            {%- include "lyric_parts.html" -%}
                         </div>
                 {% endmatch %}
             {% endfor %}

@@ -1,0 +1,12 @@
+{%- for part in text_lyric.parts -%}
+    {%- if let Some(referent) = part.referent -%}
+        <a class="annotation-link"{% if referent.anchor && !is_header %} id="ref-{{ referent.id }}-{{ referent.occurrence }}"{% endif %} href="{% if annotations.contains_key(referent.id) %}#{{ referent.note_id() }}{% else %}/{{ path|urlencode }}?id={{ song.id }}&amp;referent_id={{ referent.id }}#ref-{{ referent.id }}-{{ referent.occurrence }}{% endif %}">{{ part.text|e }}</a>
+        {%- if referent.anchor && !is_header -%}
+            {%- if let Some(annotation) = annotations.get(referent.id) -%}
+                {%- include "annotation.html" -%}
+            {%- endif -%}
+        {%- endif -%}
+    {%- else -%}
+        {{ part.text|e }}
+    {%- endif -%}
+{%- endfor -%}
